@@ -1,40 +1,106 @@
 
 
 import sys
+import os
 import sqlite3
 import hashlib
-from datetime import datetime
+import hmac
+import secrets
+import base64
+import math
 import json
-import pandas as pd
-import numpy as np
+from pathlib import Path
+from datetime import datetime
+
 from PyQt5 import QtWidgets, QtCore, QtGui
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
-from sklearn.linear_model import LinearRegression
+from openpyxl import Workbook
+from openpyxl.styles import Font, Alignment
 
-DB_NAME = 'tissue_sales_redesigned.db'
+from inventory import (
+    allocate_fifo_stock,
+    get_historical_average_cost,
+    get_inventory_total,
+    get_returnable_weight,
+)
+
+DB_FILENAME = "tissue_sales_redesigned.db"
+
+
+def _resolve_database_path() -> str:
+    """Reuse an existing database before selecting a stable per-user data directory."""
+    app_file = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve()
+    app_dir = app_file.parent
+    for candidate in (app_dir / DB_FILENAME, Path.cwd() / DB_FILENAME):
+        if candidate.is_file():
+            return str(candidate)
+    if os.name == "nt":
+        data_dir = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "NaseemAlhadeq"
+    elif sys.platform == "darwin":
+        data_dir = Path.home() / "Library" / "Application Support" / "NaseemAlhadeq"
+    else:
+        data_dir = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "NaseemAlhadeq"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return str(data_dir / DB_FILENAME)
+
+
+DB_NAME = _resolve_database_path()
+
+
+def connect_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_NAME, timeout=30)
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    return conn
 
 # ---------- Utility Functions ----------
 
+PASSWORD_HASH_SCHEME = "pbkdf2_sha256"
+PASSWORD_HASH_ITERATIONS = 310_000
+
+
 def hash_password(password: str) -> str:
-    return hashlib.sha256(password.encode()).hexdigest()
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_HASH_ITERATIONS)
+    salt_text = base64.urlsafe_b64encode(salt).decode("ascii")
+    digest_text = base64.urlsafe_b64encode(digest).decode("ascii")
+    return PASSWORD_HASH_SCHEME + "$" + str(PASSWORD_HASH_ITERATIONS) + "$" + salt_text + "$" + digest_text
+
+
+def verify_password(password: str, stored_hash: str) -> tuple[bool, bool]:
+    if stored_hash.startswith(PASSWORD_HASH_SCHEME + "$"):
+        try:
+            scheme, iterations_text, salt_text, digest_text = stored_hash.split("$", 3)
+            iterations = int(iterations_text)
+            if scheme != PASSWORD_HASH_SCHEME or not 100_000 <= iterations <= 2_000_000:
+                return False, False
+            salt = base64.urlsafe_b64decode(salt_text.encode("ascii"))
+            expected = base64.urlsafe_b64decode(digest_text.encode("ascii"))
+            actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+            return hmac.compare_digest(actual, expected), False
+        except (ValueError, TypeError):
+            return False, False
+    legacy_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(legacy_hash, stored_hash), True
 
 
 def get_setting(key: str, default=0.0) -> float:
-    with sqlite3.connect(DB_NAME) as conn:
+    with connect_db() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         return float(row[0]) if row else default
 
 
 def set_setting(key: str, value: float):
-    with sqlite3.connect(DB_NAME) as conn:
+    with connect_db() as conn:
         conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)", (key, str(value)))
 
 # ---------- Database Initialization ----------
 
 def init_db():
-    with sqlite3.connect(DB_NAME) as conn:
+    with connect_db() as conn:
         c = conn.cursor()
+        c.execute("PRAGMA journal_mode = WAL")
         # Users
         c.execute('''
             CREATE TABLE IF NOT EXISTS users (
@@ -119,52 +185,58 @@ class ForecastChart(FigureCanvasQTAgg):
 
     def plot_forecast(self):
         try:
-            with sqlite3.connect(DB_NAME) as conn:
-                df_items = pd.read_sql_query(
-                    "SELECT i.date AS invoice_date, it.type, it.line_total FROM invoices i "
-                    "JOIN invoice_items it ON i.invoice_id = it.invoice_id "
-                    "WHERE i.type IN ('بيع','إرجاع')", conn)
-            if df_items.empty:
-                self.ax.clear()
-                self.ax.text(0.5, 0.5, 'لا توجد بيانات كافية', ha='center')
-                self.draw()
-                return
-
-            df_items['invoice_date'] = pd.to_datetime(df_items['invoice_date'])
-            df_items['month'] = df_items['invoice_date'].dt.to_period('M')
-            df_items['amount'] = df_items.apply(lambda row: row['line_total'] if row['type']=='بيع' else -row['line_total'], axis=1)
-            monthly = df_items.groupby('month')['amount'].sum().reset_index()
-            monthly['date'] = monthly['month'].dt.to_timestamp()
-
-            if len(monthly) < 2:
-                self.ax.clear()
-                self.ax.text(0.5, 0.5, 'تحتاج بيانات شهرين على الأقل', ha='center')
-                self.draw()
-                return
-
-            X = np.arange(len(monthly)).reshape(-1,1)
-            y = monthly['amount'].values
-            model = LinearRegression().fit(X, y)
-            future_idx = np.arange(len(monthly), len(monthly)+3).reshape(-1,1)
-            preds = model.predict(future_idx)
-
+            with connect_db() as conn:
+                rows = conn.execute(
+                    "SELECT i.date, it.type, it.line_total "
+                    "FROM invoices i JOIN invoice_items it ON i.invoice_id = it.invoice_id "
+                    "WHERE i.type IN ('بيع','إرجاع')"
+                ).fetchall()
+            monthly_amounts = {}
+            for invoice_date, invoice_type, line_total in rows:
+                date_value = datetime.fromisoformat(str(invoice_date))
+                month_key = (date_value.year, date_value.month)
+                amount = float(line_total or 0.0) * (-1 if invoice_type == "إرجاع" else 1)
+                monthly_amounts[month_key] = monthly_amounts.get(month_key, 0.0) + amount
+            monthly = sorted(monthly_amounts.items())
             self.ax.clear()
-            dates = monthly['date']
-            self.ax.plot(dates, y, marker='o', label='صافي المبيعات الفعلي')
-            future_dates = pd.date_range(
-                start=dates.iloc[-1] + pd.offsets.MonthBegin(1),
-                periods=3,
-                freq='MS'
-            )
-            self.ax.plot(future_dates, preds, linestyle='--', marker='x', label='التنبؤ')
-            self.ax.set_title('تنبؤ صافي الطلب الشهري')
+            if not monthly:
+                self.ax.text(0.5, 0.5, "لا توجد بيانات كافية", ha="center", va="center")
+                self.draw()
+                return
+            if len(monthly) < 2:
+                self.ax.text(0.5, 0.5, "تحتاج بيانات شهرين على الأقل", ha="center", va="center")
+                self.draw()
+                return
+            xs = list(range(len(monthly)))
+            ys = [amount for _, amount in monthly]
+            mean_x, mean_y = sum(xs)/len(xs), sum(ys)/len(ys)
+            denom = sum((x-mean_x)**2 for x in xs)
+            slope = sum((x-mean_x)*(y-mean_y) for x,y in zip(xs,ys))/denom if denom else 0.0
+            intercept = mean_y - slope*mean_x
+            predictions = [intercept+slope*x for x in range(len(monthly),len(monthly)+3)]
+            actual_dates = [datetime(year,month,1) for (year,month),_ in monthly]
+            future_dates=[]
+            year,month=monthly[-1][0]
+            for _ in range(3):
+                month += 1
+                if month == 13:
+                    month=1
+                    year += 1
+                future_dates.append(datetime(year,month,1))
+            self.ax.plot(actual_dates,ys,marker="o",label="صافي المبيعات الفعلي")
+            self.ax.plot(future_dates,predictions,linestyle="--",marker="x",label="التنبؤ")
+            self.ax.set_title("تنبؤ صافي الطلب الشهري")
             self.ax.legend()
             self.ax.grid(True)
-            self.ax.set_xlabel('الشهر')
-            self.ax.set_ylabel('صافي المبيعات (د.ل)')
+            self.ax.set_xlabel("الشهر")
+            self.ax.set_ylabel("صافي المبيعات (د.ل)")
+            self.ax.figure.autofmt_xdate()
             self.draw()
-        except Exception as e:
-            print(f"Error in forecasting: {str(e)}")
+        except Exception as exc:
+            self.ax.clear()
+            self.ax.text(0.5,0.5,"تعذر تحميل بيانات التنبؤ",ha="center",va="center")
+            self.draw()
+            print(f"Error in forecasting: {exc}")
 
 # ---------- Multi-Column Filter Class ----------
 
@@ -175,7 +247,8 @@ class MultiColumnFilterProxyModel(QtCore.QSortFilterProxyModel):
             return True
         for column in range(self.sourceModel().columnCount()):
             index = self.sourceModel().index(source_row, column, source_parent)
-            if regex.indexIn(self.sourceModel().data(index)) >= 0:
+            value = self.sourceModel().data(index, QtCore.Qt.DisplayRole)
+            if value is not None and regex.indexIn(str(value)) >= 0:
                 return True
         return False
 
@@ -231,13 +304,18 @@ class LoginDialog(QtWidgets.QDialog):
     def handle_login(self):
         uname = self.user_input.text().strip()
         pwd = self.pass_input.text()
-        with sqlite3.connect(DB_NAME) as conn:
+        with connect_db() as conn:
             row = conn.execute("SELECT password, role FROM users WHERE username=?", (uname,)).fetchone()
-        if row and hash_password(pwd) == row[0]:
-            self.user, self.role = uname, row[1]
-            self.accept()
-        else:
-            QtWidgets.QMessageBox.warning(self,'خطأ','بيانات الاعتماد غير صحيحة')
+        if row:
+            valid, legacy = verify_password(pwd, row[0])
+            if valid:
+                if legacy:
+                    with connect_db() as conn:
+                        conn.execute("UPDATE users SET password=? WHERE username=?", (hash_password(pwd), uname))
+                self.user, self.role = uname, row[1]
+                self.accept()
+                return
+        QtWidgets.QMessageBox.warning(self,"خطأ","بيانات الاعتماد غير صحيحة")
 
 # ---------- Main Window ----------
 
@@ -280,11 +358,13 @@ class MainWindow(QtWidgets.QMainWindow):
                 ('التقارير', self.create_report_page),
                 ('إدارة المستخدمين', self.create_user_page),
                 ('الإعدادات', self.create_settings_page),
+                ('تغيير كلمة المرور', self.create_password_page),
             ]
         else:
-            # الموظف العادي: فقط البيع والإرجاع
+            # الموظف العادي: البيع والإرجاع وتغيير كلمة المرور فقط
             pages = [
                 ('بيع/إرجاع', self.create_sales_return_page),
+                ('تغيير كلمة المرور', self.create_password_page),
             ]
 
         self.btn_group = QtWidgets.QButtonGroup()
@@ -382,64 +462,34 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def add_sales_item(self):
         try:
-            w = float(self.sales_weight_input.text())
+            weight=float(self.sales_weight_input.text())
         except ValueError:
-            QtWidgets.QMessageBox.warning(self,'خطأ','الرجاء إدخال وزن صحيح')
+            QtWidgets.QMessageBox.warning(self,"خطأ","الرجاء إدخال وزن صحيح")
             return
-        total_stock = self.get_total_inventory()
-        if w > total_stock:
-            QtWidgets.QMessageBox.warning(self,'خطأ','المخزون غير كافٍ')
+        if not math.isfinite(weight) or weight<=0:
+            QtWidgets.QMessageBox.warning(self,"خطأ","يجب أن يكون الوزن أكبر من صفر")
             return
-
-        allocation = []
-        cost = 0.0
-        rem = w
-        with sqlite3.connect(DB_NAME) as conn:
-            cur = conn.cursor()
-            cur.execute("BEGIN IMMEDIATE")
-            cur.execute("SELECT id, remaining_quantity, purchase_price FROM inventory_batches WHERE remaining_quantity > 0 ORDER BY purchase_date ASC")
-            for bid, br, bp in cur.fetchall():
-                if rem <= 0: break
-                deduct = min(rem, br)
-                br_new = br - deduct
-                cur.execute("UPDATE inventory_batches SET remaining_quantity=? WHERE id=?", (br_new, bid))
-                allocation.append({'batch_id': bid, 'quantity': deduct, 'unit_cost': bp})
-                cost += deduct * bp
-                rem -= deduct
-            conn.commit()
-
-        ppk = get_setting('price_per_kg')
-        line_total = w * ppk
-
-        row = self.sales_table.rowCount()
+        pending=sum(float(self.sales_table.item(r,0).text()) for r in range(self.sales_table.rowCount()))
+        available=self.get_total_inventory()-pending
+        if weight>available+1e-6:
+            QtWidgets.QMessageBox.warning(self,"خطأ",f"المخزون المتاح بعد عناصر الفاتورة الحالية: {max(0.0,available):.2f} كجم")
+            return
+        price=get_setting("price_per_kg")
+        total=weight*price
+        row=self.sales_table.rowCount()
         self.sales_table.insertRow(row)
-        items = [f"{w:.2f}", f"{ppk:.2f}", f"{line_total:.2f}"]
-        for col, val in enumerate(items):
-            itm = QtWidgets.QTableWidgetItem(val)
-            itm.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-            self.sales_table.setItem(row, col, itm)
-        if not hasattr(self.sales_table, 'rowData'):
-            self.sales_table.rowData = {}
-        self.sales_table.rowData[row] = {'allocation': allocation, 'cost': cost, 'profit': line_total - cost}
-
+        for col,value in enumerate((f"{weight:.2f}",f"{price:.2f}",f"{total:.2f}")):
+            item=QtWidgets.QTableWidgetItem(value)
+            item.setTextAlignment(QtCore.Qt.AlignRight|QtCore.Qt.AlignVCenter)
+            self.sales_table.setItem(row,col,item)
         self.sales_weight_input.clear()
         self.sales_weight_input.setFocus()
         self.update_sales_total()
 
     def remove_sales_selected(self):
-        rows = sorted({idx.row() for idx in self.sales_table.selectedIndexes()}, reverse=True)
-        with sqlite3.connect(DB_NAME) as conn:
-            cur = conn.cursor()
-            cur.execute("BEGIN IMMEDIATE")
-            for r in rows:
-                alloc = self.sales_table.rowData.get(r, {}).get('allocation', [])
-                for a in alloc:
-                    cur.execute("SELECT remaining_quantity FROM inventory_batches WHERE id=?", (a['batch_id'],))
-                    remq = cur.fetchone()[0]
-                    cur.execute("UPDATE inventory_batches SET remaining_quantity=? WHERE id=?", (remq + a['quantity'], a['batch_id']))
-                del self.sales_table.rowData[r]
-                self.sales_table.removeRow(r)
-            conn.commit()
+        rows=sorted({idx.row() for idx in self.sales_table.selectedIndexes()},reverse=True)
+        for row in rows:
+            self.sales_table.removeRow(row)
         self.update_sales_total()
 
     def update_sales_total(self):
@@ -447,40 +497,47 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_sales_total.setText(f"إجمالي الفاتورة: {total:.2f} د.ل")
 
     def process_sales_invoice(self):
-        if self.sales_table.rowCount() == 0:
-            QtWidgets.QMessageBox.warning(self,'تحذير','لا توجد عناصر لإتمام العملية')
+        if self.sales_table.rowCount()==0:
+            QtWidgets.QMessageBox.warning(self,"تحذير","لا توجد عناصر لإتمام العملية")
             return
-        if QtWidgets.QMessageBox.question(self,'تأكيد','هل تريد إصدار فاتورة البيع؟', QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+        if QtWidgets.QMessageBox.question(self,"تأكيد","هل تريد إصدار فاتورة البيع؟",QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No)!=QtWidgets.QMessageBox.Yes:
             return
-        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        with sqlite3.connect(DB_NAME) as conn:
-            cur = conn.cursor()
-            cur.execute("INSERT INTO invoices(date,user,type) VALUES(?,?,?)", (now, self.user, 'بيع'))
-            invoice_id = cur.lastrowid
-            for r in range(self.sales_table.rowCount()):
-                w = float(self.sales_table.item(r,0).text())
-                ppk = float(self.sales_table.item(r,1).text())
-                line_total = float(self.sales_table.item(r,2).text())
-                data = self.sales_table.rowData.get(r, {})
-                cost = data.get('cost', 0.0)
-                profit = data.get('profit', 0.0)
-                alloc = data.get('allocation', [])
-                batch_allocation = json.dumps(alloc, ensure_ascii=False)
-                cur.execute(
-                    "INSERT INTO invoice_items(invoice_id,weight,unit_price,line_total,cost_price,profit,type,batch_allocation) "
-                    "VALUES(?,?,?,?,?,?,?,?)", (invoice_id, w, ppk, line_total, cost, profit, 'بيع', batch_allocation)
-                )
-                item_id = cur.lastrowid
-                for a in alloc:
+        now=datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with connect_db() as conn:
+                cur=conn.cursor()
+                cur.execute("BEGIN IMMEDIATE")
+                cur.execute("INSERT INTO invoices(date,user,type) VALUES(?,?,?)",(now,self.user,"بيع"))
+                invoice_id=cur.lastrowid
+                total_amount=0.0
+                for row in range(self.sales_table.rowCount()):
+                    weight=float(self.sales_table.item(row,0).text())
+                    price=float(self.sales_table.item(row,1).text())
+                    if not math.isfinite(weight) or weight<=0:
+                        raise ValueError("يوجد وزن غير صالح في الفاتورة")
+                    allocation,cost=allocate_fifo_stock(cur,weight)
+                    line_total=weight*price
+                    profit=line_total-cost
                     cur.execute(
-                        "INSERT INTO stock_movements(date,batch_id,quantity,movement_type,unit_cost,invoice_item_id) "
-                        "VALUES(?,?,?,?,?,?)", (now, a['batch_id'], a['quantity'], 'سحب', a['unit_cost'], item_id)
+                        "INSERT INTO invoice_items(invoice_id,weight,unit_price,line_total,cost_price,profit,type,batch_allocation) VALUES(?,?,?,?,?,?,?,?)",
+                        (invoice_id,weight,price,line_total,cost,profit,"بيع",json.dumps(allocation,ensure_ascii=False))
                     )
-            cur.execute("SELECT SUM(line_total) FROM invoice_items WHERE invoice_id=?", (invoice_id,))
-            total_amount = cur.fetchone()[0] or 0.0
-            cur.execute("UPDATE invoices SET total_amount=?, status='مكتملة' WHERE invoice_id=?", (total_amount, invoice_id))
-            conn.commit()
-        QtWidgets.QMessageBox.information(self,'نجاح','تم إصدار فاتورة البيع بنجاح')
+                    item_id=cur.lastrowid
+                    for batch in allocation:
+                        cur.execute(
+                            "INSERT INTO stock_movements(date,batch_id,quantity,movement_type,unit_cost,invoice_item_id) VALUES(?,?,?,?,?,?)",
+                            (now,batch["batch_id"],batch["quantity"],"سحب",batch["unit_cost"],item_id)
+                        )
+                    total_amount += line_total
+                cur.execute("UPDATE invoices SET total_amount=?,status='مكتملة' WHERE invoice_id=?",(total_amount,invoice_id))
+                conn.commit()
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self,"تعذر إتمام البيع",str(exc))
+            return
+        except sqlite3.Error as exc:
+            QtWidgets.QMessageBox.critical(self,"خطأ في قاعدة البيانات",f"لم يتم حفظ الفاتورة وتم التراجع عن العملية.\n{exc}")
+            return
+        QtWidgets.QMessageBox.information(self,"نجاح","تم إصدار فاتورة البيع بنجاح")
         self.sales_table.setRowCount(0)
         self.update_sales_total()
 
@@ -536,70 +593,42 @@ class MainWindow(QtWidgets.QMainWindow):
         return tab
 
     def add_return_item(self):
-        # قراءة الوزن المدخل
         try:
-            w = float(self.return_weight_input.text())
+            weight=float(self.return_weight_input.text())
         except ValueError:
-            QtWidgets.QMessageBox.warning(self, 'خطأ', 'الرجاء إدخال وزن صحيح')
+            QtWidgets.QMessageBox.warning(self,"خطأ","الرجاء إدخال وزن صحيح")
             return
-
-        # التحقق من ألا يتجاوز الإرجاع ما تم بيعه
-        with sqlite3.connect(DB_NAME) as conn:
-            cur = conn.cursor()
-            # إجمالي الوزن المباع
-            cur.execute("SELECT COALESCE(SUM(weight), 0) FROM invoice_items WHERE type='بيع'")
-            total_sold = cur.fetchone()[0] or 0.0
-            # إجمالي الوزن المرجوع
-            cur.execute("SELECT COALESCE(SUM(weight), 0) FROM invoice_items WHERE type='إرجاع'")
-            total_returned = cur.fetchone()[0] or 0.0
-        available_to_return = total_sold - total_returned
-        if w > available_to_return:
-            QtWidgets.QMessageBox.warning(
-                self, 'خطأ',
-                f'لا يمكنك إرجاع أكثر من الوزن المبيَّع. الحد الأقصى المتاح للإرجاع: {available_to_return:.2f} كجم'
-            )
+        if not math.isfinite(weight) or weight<=0:
+            QtWidgets.QMessageBox.warning(self,"خطأ","يجب أن يكون الوزن أكبر من صفر")
             return
-
-        # حساب تكلفة الإرجاع عبر متوسط تكاليف المخزون
-        with sqlite3.connect(DB_NAME) as conn:
-            df = pd.read_sql_query(
-                "SELECT remaining_quantity, purchase_price FROM inventory_batches WHERE remaining_quantity > 0",
-                conn
-            )
-        if df.empty:
-            QtWidgets.QMessageBox.warning(self, 'خطأ', 'لا يوجد مخزون لحساب تكلفة الإرجاع')
+        pending=sum(float(self.return_table.item(r,0).text()) for r in range(self.return_table.rowCount()))
+        with connect_db() as conn:
+            cur=conn.cursor()
+            available=get_returnable_weight(cur)
+            avg_cost=get_historical_average_cost(cur)
+        remaining=available-pending
+        if weight>remaining+1e-6:
+            QtWidgets.QMessageBox.warning(self,"خطأ",f"الكمية المتبقية القابلة للإرجاع: {max(0.0,remaining):.2f} كجم")
             return
-        total_rem = df['remaining_quantity'].sum()
-        avg_cost = (df['remaining_quantity'] * df['purchase_price']).sum() / total_rem
-
-        # حساب المبلغ الواجب سداده
-        ppk = get_setting('price_per_kg')
-        line_total = w * ppk
-
-        # إضافة السطر إلى جدول الإرجاع
-        row = self.return_table.rowCount()
+        if avg_cost is None:
+            QtWidgets.QMessageBox.warning(self,"خطأ","لا توجد مبيعات مسجلة يمكن إرجاعها")
+            return
+        price=get_setting("price_per_kg")
+        total=weight*price
+        row=self.return_table.rowCount()
         self.return_table.insertRow(row)
-        items = [f"{w:.2f}", f"{ppk:.2f}", f"{line_total:.2f}"]
-        for col, val in enumerate(items):
-            itm = QtWidgets.QTableWidgetItem(val)
-            itm.setTextAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-            self.return_table.setItem(row, col, itm)
-
-        # تخزين بيانات الإرجاع مؤقتاً
-        if not hasattr(self.return_table, 'returnData'):
-            self.return_table.returnData = {}
-        self.return_table.returnData[row] = {'quantity': w, 'unit_cost': avg_cost}
-
-        # تحديث المجموع الكلي
+        for col,value in enumerate((f"{weight:.2f}",f"{price:.2f}",f"{total:.2f}")):
+            item=QtWidgets.QTableWidgetItem(value)
+            item.setTextAlignment(QtCore.Qt.AlignRight|QtCore.Qt.AlignVCenter)
+            self.return_table.setItem(row,col,item)
         self.return_weight_input.clear()
         self.return_weight_input.setFocus()
         self.update_return_total()
 
     def remove_return_selected(self):
-        rows = sorted({idx.row() for idx in self.return_table.selectedIndexes()}, reverse=True)
-        for r in rows:
-            del self.return_table.returnData[r]
-            self.return_table.removeRow(r)
+        rows=sorted({idx.row() for idx in self.return_table.selectedIndexes()},reverse=True)
+        for row in rows:
+            self.return_table.removeRow(row)
         self.update_return_total()
 
     def update_return_total(self):
@@ -607,43 +636,56 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_return_total.setText(f"إجمالي سداد الفاتورة: {total_sadad:.2f} د.ل")
 
     def process_return_invoice(self):
-        if self.return_table.rowCount() == 0:
-            QtWidgets.QMessageBox.warning(self,'تحذير','لا توجد عناصر للإرجاع')
+        if self.return_table.rowCount()==0:
+            QtWidgets.QMessageBox.warning(self,"تحذير","لا توجد عناصر للإرجاع")
             return
-        if QtWidgets.QMessageBox.question(self,'تأكيد','هل تريد إصدار فاتورة الإرجاع؟', QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+        if QtWidgets.QMessageBox.question(self,"تأكيد","هل تريد إصدار فاتورة الإرجاع؟",QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No)!=QtWidgets.QMessageBox.Yes:
             return
-        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        with sqlite3.connect(DB_NAME) as conn:
-            cur = conn.cursor()
-            cur.execute("INSERT INTO invoices(date,user,type) VALUES(?,?,?)", (now, self.user, 'إرجاع'))
-            invoice_id = cur.lastrowid
-            for r in range(self.return_table.rowCount()):
-                w = float(self.return_table.item(r,0).text())
-                ppk = float(self.return_table.item(r,1).text())
-                line_total = float(self.return_table.item(r,2).text())
-                data = self.return_table.returnData.get(r, {})
-                cost_price = w * data.get('unit_cost', 0.0)
-                profit = line_total - cost_price
-                cur.execute(
-                    "INSERT INTO inventory_batches(purchase_date,quantity_initial,purchase_price,remaining_quantity) VALUES(?,?,?,?)", 
-                    (now, w, data.get('unit_cost', 0.0), w)
-                )
-                batch_id = cur.lastrowid
-                batch_allocation = json.dumps({'restocked_batch_id': batch_id, 'quantity': w, 'unit_cost': data.get('unit_cost', 0.0)}, ensure_ascii=False)
-                cur.execute(
-                    "INSERT INTO invoice_items(invoice_id,weight,unit_price,line_total,cost_price,profit,type,batch_allocation) "
-                    "VALUES(?,?,?,?,?,?,?,?)", (invoice_id, w, ppk, line_total, cost_price, profit, 'إرجاع', batch_allocation)
-                )
-                item_id = cur.lastrowid
-                cur.execute(
-                    "INSERT INTO stock_movements(date,batch_id,quantity,movement_type,unit_cost,invoice_item_id) VALUES(?,?,?,?,?,?)", 
-                    (now, batch_id, w, 'إضافة', data.get('unit_cost', 0.0), item_id)
-                )
-            cur.execute("SELECT SUM(line_total) FROM invoice_items WHERE invoice_id=?", (invoice_id,))
-            total_refund = cur.fetchone()[0] or 0.0
-            cur.execute("UPDATE invoices SET total_amount=?, status='مكتملة' WHERE invoice_id=?", (total_refund, invoice_id))
-            conn.commit()
-        QtWidgets.QMessageBox.information(self,'نجاح','تم إصدار فاتورة الإرجاع بنجاح')
+        now=datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        pending=sum(float(self.return_table.item(r,0).text()) for r in range(self.return_table.rowCount()))
+        try:
+            with connect_db() as conn:
+                cur=conn.cursor()
+                cur.execute("BEGIN IMMEDIATE")
+                available=get_returnable_weight(cur)
+                if pending>available+1e-6:
+                    raise ValueError(f"الكمية المطلوبة {pending:.2f} كجم تتجاوز المتاح للإرجاع {available:.2f} كجم")
+                avg_cost=get_historical_average_cost(cur)
+                if avg_cost is None:
+                    raise ValueError("لا توجد مبيعات مسجلة يمكن إرجاعها")
+                cur.execute("INSERT INTO invoices(date,user,type) VALUES(?,?,?)",(now,self.user,"إرجاع"))
+                invoice_id=cur.lastrowid
+                total_refund=0.0
+                for row in range(self.return_table.rowCount()):
+                    weight=float(self.return_table.item(row,0).text())
+                    price=float(self.return_table.item(row,1).text())
+                    line_total=float(self.return_table.item(row,2).text())
+                    cost=weight*avg_cost
+                    cur.execute(
+                        "INSERT INTO inventory_batches(purchase_date,quantity_initial,purchase_price,remaining_quantity) VALUES(?,?,?,?)",
+                        (now,weight,avg_cost,weight)
+                    )
+                    batch_id=cur.lastrowid
+                    allocation_json=json.dumps({"restocked_batch_id":batch_id,"quantity":weight,"unit_cost":avg_cost},ensure_ascii=False)
+                    cur.execute(
+                        "INSERT INTO invoice_items(invoice_id,weight,unit_price,line_total,cost_price,profit,type,batch_allocation) VALUES(?,?,?,?,?,?,?,?)",
+                        (invoice_id,weight,price,line_total,cost,line_total-cost,"إرجاع",allocation_json)
+                    )
+                    item_id=cur.lastrowid
+                    cur.execute(
+                        "INSERT INTO stock_movements(date,batch_id,quantity,movement_type,unit_cost,invoice_item_id) VALUES(?,?,?,?,?,?)",
+                        (now,batch_id,weight,"إضافة",avg_cost,item_id)
+                    )
+                    total_refund += line_total
+                cur.execute("UPDATE invoices SET total_amount=?,status='مكتملة' WHERE invoice_id=?",(total_refund,invoice_id))
+                conn.commit()
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self,"تعذر إتمام الإرجاع",str(exc))
+            return
+        except sqlite3.Error as exc:
+            QtWidgets.QMessageBox.critical(self,"خطأ في قاعدة البيانات",f"لم يتم حفظ الإرجاع وتم التراجع عن العملية.\n{exc}")
+            return
+        QtWidgets.QMessageBox.information(self,"نجاح","تم إصدار فاتورة الإرجاع بنجاح")
         self.return_table.setRowCount(0)
         self.update_return_total()
 
@@ -678,34 +720,42 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def process_purchase_invoice(self):
         try:
-            w = float(self.purchase_weight.text())
-            pp = float(self.purchase_price.text())
+            weight=float(self.purchase_weight.text())
+            purchase_price=float(self.purchase_price.text())
         except ValueError:
-            QtWidgets.QMessageBox.warning(self,'خطأ','الرجاء إدخال قيم صحيحة')
+            QtWidgets.QMessageBox.warning(self,"خطأ","الرجاء إدخال قيم صحيحة")
             return
-        now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        with sqlite3.connect(DB_NAME) as conn:
-            cur = conn.cursor()
-            cur.execute("INSERT INTO invoices(date,user,type) VALUES(?,?,?)", (now, self.user, 'شراء'))
-            invoice_id = cur.lastrowid
-            line_total = w * pp
-            cur.execute(
-                "INSERT INTO invoice_items(invoice_id,weight,unit_price,line_total,cost_price,profit,type,batch_allocation) "
-                "VALUES(?,?,?,?,?,?,?,?)", (invoice_id, w, pp, line_total, line_total, 0.0, 'شراء', None)
-            )
-            item_id = cur.lastrowid
-            cur.execute(
-                "INSERT INTO inventory_batches(purchase_date,quantity_initial,purchase_price,remaining_quantity) VALUES(?,?,?,?)", 
-                (now, w, pp, w)
-            )
-            batch_id = cur.lastrowid
-            cur.execute(
-                "INSERT INTO stock_movements(date,batch_id,quantity,movement_type,unit_cost,invoice_item_id) VALUES(?,?,?,?,?,?)", 
-                (now, batch_id, w, 'إضافة', pp, item_id)
-            )
-            cur.execute("UPDATE invoices SET total_amount=?, status='مكتملة' WHERE invoice_id=?", (line_total, invoice_id))
-            conn.commit()
-        QtWidgets.QMessageBox.information(self,'نجاح','تمت إضافة فاتورة الشراء بنجاح')
+        if not math.isfinite(weight) or not math.isfinite(purchase_price) or weight<=0 or purchase_price<=0:
+            QtWidgets.QMessageBox.warning(self,"خطأ","يجب أن يكون الوزن وسعر الشراء أكبر من صفر")
+            return
+        now=datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        total=weight*purchase_price
+        try:
+            with connect_db() as conn:
+                cur=conn.cursor()
+                cur.execute("BEGIN IMMEDIATE")
+                cur.execute("INSERT INTO invoices(date,user,type) VALUES(?,?,?)",(now,self.user,"شراء"))
+                invoice_id=cur.lastrowid
+                cur.execute(
+                    "INSERT INTO invoice_items(invoice_id,weight,unit_price,line_total,cost_price,profit,type,batch_allocation) VALUES(?,?,?,?,?,?,?,?)",
+                    (invoice_id,weight,purchase_price,total,total,0.0,"شراء",None)
+                )
+                item_id=cur.lastrowid
+                cur.execute(
+                    "INSERT INTO inventory_batches(purchase_date,quantity_initial,purchase_price,remaining_quantity) VALUES(?,?,?,?)",
+                    (now,weight,purchase_price,weight)
+                )
+                batch_id=cur.lastrowid
+                cur.execute(
+                    "INSERT INTO stock_movements(date,batch_id,quantity,movement_type,unit_cost,invoice_item_id) VALUES(?,?,?,?,?,?)",
+                    (now,batch_id,weight,"إضافة",purchase_price,item_id)
+                )
+                cur.execute("UPDATE invoices SET total_amount=?,status='مكتملة' WHERE invoice_id=?",(total,invoice_id))
+                conn.commit()
+        except sqlite3.Error as exc:
+            QtWidgets.QMessageBox.critical(self,"خطأ",f"تعذر حفظ فاتورة الشراء:\n{exc}")
+            return
+        QtWidgets.QMessageBox.information(self,"نجاح","تمت إضافة فاتورة الشراء بنجاح")
         self.purchase_weight.clear()
         self.purchase_price.clear()
 
@@ -758,79 +808,90 @@ class MainWindow(QtWidgets.QMainWindow):
         btn_export.clicked.connect(self.export_excel)
         layout.addWidget(btn_export)
 
-        self.load_report()
         return page
 
     def load_report(self):
-        total_inv = self.get_total_inventory()
-        total_cost = self.get_total_investment()
-        self.lbl_inventory.setText(
-            f"المخزون الحالي: {total_inv:.2f} كجم    إجمالي الاستثمار: {total_cost:.2f} د.ل"
-        )
-        reorder = get_setting('reorder_point')
-        if total_inv < reorder:
-            QtWidgets.QMessageBox.warning(
-                self,'تنبيه',
-                f'المخزون ({total_inv:.2f} كجم) أقل من نقطة إعادة الطلب ({reorder:.2f} كجم)'
-            )
-        d1 = self.date_from.date().toString('yyyy-MM-dd')
-        d2 = self.date_to.date().toString('yyyy-MM-dd')
-        with sqlite3.connect(DB_NAME) as conn:
-            df = pd.read_sql_query(
+        total_inventory=self.get_total_inventory()
+        total_investment=self.get_total_investment()
+        reorder=get_setting("reorder_point")
+        text=f"المخزون الحالي: {total_inventory:.2f} كجم    إجمالي الاستثمار: {total_investment:.2f} د.ل"
+        if total_inventory<reorder:
+            text += f"    ⚠ المخزون أقل من نقطة إعادة الطلب ({reorder:.2f} كجم)"
+        self.lbl_inventory.setText(text)
+        if self.date_from.date()>self.date_to.date():
+            QtWidgets.QMessageBox.warning(self,"خطأ","تاريخ البداية يجب ألا يتجاوز تاريخ النهاية")
+            return
+        d1=self.date_from.date().toString("yyyy-MM-dd")
+        d2=self.date_to.date().toString("yyyy-MM-dd")
+        with connect_db() as conn:
+            rows=conn.execute(
                 """
-                SELECT i.invoice_id, i.date, i.type, i.user, i.total_amount, it.weight, it.unit_price, it.cost_price, it.profit
-                FROM invoices i
-                JOIN invoice_items it ON i.invoice_id = it.invoice_id
+                SELECT i.invoice_id,i.date,i.type,i.user,i.total_amount,
+                       it.weight,it.unit_price,it.cost_price,it.profit
+                FROM invoices i JOIN invoice_items it ON i.invoice_id=it.invoice_id
                 WHERE i.date BETWEEN ? AND ?
-                ORDER BY i.date DESC
-                """,
-                conn, params=(f"{d1} 00:00:00", f"{d2} 23:59:59")
-            )
-        self.model.removeRows(0, self.model.rowCount())
-        for _, row in df.iterrows():
-            items = [
-                QtGui.QStandardItem(str(row['invoice_id'])),
-                QtGui.QStandardItem(row['date']),
-                QtGui.QStandardItem(row['type']),
-                QtGui.QStandardItem(row['user']),
-                QtGui.QStandardItem(f"{row['total_amount']:.2f}"),
-                QtGui.QStandardItem(f"{row['weight']:.2f}"),
-                QtGui.QStandardItem(f"{row['unit_price']:.2f}"),
-                QtGui.QStandardItem(f"{row['cost_price']:.2f}"),
-                QtGui.QStandardItem(f"{row['profit']:.2f}")
+                ORDER BY i.date DESC,i.invoice_id DESC,it.item_id ASC
+                """,(f"{d1} 00:00:00",f"{d2} 23:59:59")
+            ).fetchall()
+        self.model.removeRows(0,self.model.rowCount())
+        for row in rows:
+            values=[
+                str(row[0]),str(row[1]),str(row[2]),str(row[3]),
+                f"{float(row[4]):.2f}",f"{float(row[5]):.2f}",
+                f"{float(row[6]):.2f}",f"{float(row[7]):.2f}",f"{float(row[8]):.2f}"
             ]
-            for itm in items:
-                itm.setTextAlignment(QtCore.Qt.AlignCenter)
+            items=[QtGui.QStandardItem(value) for value in values]
+            for item in items:
+                item.setTextAlignment(QtCore.Qt.AlignCenter)
             self.model.appendRow(items)
 
     def get_total_inventory(self):
-        with sqlite3.connect(DB_NAME) as conn:
-            return conn.execute(
-                "SELECT SUM(remaining_quantity) FROM inventory_batches"
-            ).fetchone()[0] or 0.0
+        with connect_db() as conn:
+            return get_inventory_total(conn.cursor())
 
     def get_total_investment(self):
-        with sqlite3.connect(DB_NAME) as conn:
-            return conn.execute(
-                "SELECT SUM(remaining_quantity * purchase_price) FROM inventory_batches"
-            ).fetchone()[0] or 0.0
+        with connect_db() as conn:
+            row=conn.execute(
+                "SELECT COALESCE(SUM(remaining_quantity*purchase_price),0) FROM inventory_batches"
+            ).fetchone()
+            return float(row[0] or 0.0)
 
     def export_excel(self):
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "حفظ التقرير", "", "ملف إكسل (*.xlsx)"
+        path,_=QtWidgets.QFileDialog.getSaveFileName(
+            self,"حفظ التقرير","تقرير_المبيعات.xlsx","ملف إكسل (*.xlsx)"
         )
         if not path:
             return
-        data = []
-        for r in range(self.proxy.rowCount()):
-            row_data = []
-            for c in range(self.proxy.columnCount()):
-                row_data.append(self.proxy.data(self.proxy.index(r, c)))
-            data.append(row_data)
-        cols = [self.model.headerData(i, QtCore.Qt.Horizontal) for i in range(self.model.columnCount())]
-        df = pd.DataFrame(data, columns=cols)
-        df.to_excel(path, index=False)
-        QtWidgets.QMessageBox.information(self,'تم التصدير', f'تم تصدير التقرير إلى:\n{path}')
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        try:
+            workbook=Workbook()
+            sheet=workbook.active
+            sheet.title="تقرير المبيعات"
+            sheet.sheet_view.rightToLeft=True
+            headers=[self.model.headerData(c,QtCore.Qt.Horizontal) for c in range(self.model.columnCount())]
+            sheet.append(headers)
+            for cell in sheet[1]:
+                cell.font=Font(bold=True)
+                cell.alignment=Alignment(horizontal="center",vertical="center")
+            for r in range(self.proxy.rowCount()):
+                sheet.append([
+                    self.proxy.data(self.proxy.index(r,c),QtCore.Qt.DisplayRole)
+                    for c in range(self.proxy.columnCount())
+                ])
+            sheet.freeze_panes="A2"
+            sheet.auto_filter.ref=sheet.dimensions
+            for cells in sheet.columns:
+                maximum=max((len(str(cell.value)) for cell in cells if cell.value is not None),default=10)
+                sheet.column_dimensions[cells[0].column_letter].width=min(max(maximum+2,12),32)
+            workbook.save(path)
+        except (OSError,PermissionError,ValueError) as exc:
+            QtWidgets.QMessageBox.critical(self,"فشل التصدير",f"تعذر حفظ ملف Excel. تحقق من صلاحيات الملف وإغلاقه إن كان مفتوحاً.\n{exc}")
+            return
+        except Exception as exc:
+            QtWidgets.QMessageBox.critical(self,"فشل التصدير",f"حدث خطأ أثناء التصدير:\n{exc}")
+            return
+        QtWidgets.QMessageBox.information(self,"تم التصدير",f"تم تصدير التقرير إلى:\n{path}")
 
     # ----- User Management Page -----
     def create_user_page(self):
@@ -861,7 +922,7 @@ class MainWindow(QtWidgets.QMainWindow):
         return page
 
     def load_users(self):
-        with sqlite3.connect(DB_NAME) as conn:
+        with connect_db() as conn:
             users = conn.execute(
                 "SELECT username, role FROM users WHERE role!='مسؤول'"
             ).fetchall()
@@ -876,13 +937,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def add_user(self):
         uname = self.u_username.text().strip()
-        pwd = self.u_password.text().strip()
+        pwd = self.u_password.text()
         role = self.u_role.currentText()
-        if not uname or not pwd:
-            QtWidgets.QMessageBox.warning(self,'خطأ','املأ جميع الحقول')
+        if not uname or not pwd.strip():
+            QtWidgets.QMessageBox.warning(self,"خطأ","املأ جميع الحقول")
+            return
+        if len(pwd)<8:
+            QtWidgets.QMessageBox.warning(self,"خطأ","يجب ألا تقل كلمة المرور عن 8 أحرف")
             return
         try:
-            with sqlite3.connect(DB_NAME) as conn:
+            with connect_db() as conn:
                 conn.execute(
                     "INSERT INTO users(username,password,role) VALUES(?,?,?)",
                     (uname, hash_password(pwd), role)
@@ -901,9 +965,49 @@ class MainWindow(QtWidgets.QMainWindow):
             f'هل أنت متأكد من حذف المستخدم {username}؟',
             QtWidgets.QMessageBox.Yes|QtWidgets.QMessageBox.No
         ) == QtWidgets.QMessageBox.Yes:
-            with sqlite3.connect(DB_NAME) as conn:
+            with connect_db() as conn:
                 conn.execute("DELETE FROM users WHERE username=?", (username,))
             self.load_users()
+
+    def create_password_page(self):
+        page=QtWidgets.QWidget()
+        page.setLayoutDirection(QtCore.Qt.RightToLeft)
+        layout=QtWidgets.QFormLayout(page)
+        layout.setContentsMargins(20,20,20,20)
+        self.current_password_input=QtWidgets.QLineEdit()
+        self.current_password_input.setEchoMode(QtWidgets.QLineEdit.Password)
+        self.new_password_input=QtWidgets.QLineEdit()
+        self.new_password_input.setEchoMode(QtWidgets.QLineEdit.Password)
+        self.confirm_password_input=QtWidgets.QLineEdit()
+        self.confirm_password_input.setEchoMode(QtWidgets.QLineEdit.Password)
+        button=QtWidgets.QPushButton("تحديث كلمة المرور")
+        button.clicked.connect(self.change_password)
+        layout.addRow("كلمة المرور الحالية:",self.current_password_input)
+        layout.addRow("كلمة المرور الجديدة:",self.new_password_input)
+        layout.addRow("تأكيد كلمة المرور:",self.confirm_password_input)
+        layout.addRow(button)
+        return page
+
+    def change_password(self):
+        current=self.current_password_input.text()
+        new=self.new_password_input.text()
+        confirm=self.confirm_password_input.text()
+        if not new.strip() or len(new)<8:
+            QtWidgets.QMessageBox.warning(self,"خطأ","يجب ألا تقل كلمة المرور الجديدة عن 8 أحرف")
+            return
+        if new!=confirm:
+            QtWidgets.QMessageBox.warning(self,"خطأ","تأكيد كلمة المرور غير مطابق")
+            return
+        with connect_db() as conn:
+            row=conn.execute("SELECT password FROM users WHERE username=?",(self.user,)).fetchone()
+            if not row or not verify_password(current,row[0])[0]:
+                QtWidgets.QMessageBox.warning(self,"خطأ","كلمة المرور الحالية غير صحيحة")
+                return
+            conn.execute("UPDATE users SET password=? WHERE username=?",(hash_password(new),self.user))
+        self.current_password_input.clear()
+        self.new_password_input.clear()
+        self.confirm_password_input.clear()
+        QtWidgets.QMessageBox.information(self,"نجاح","تم تحديث كلمة المرور بنجاح")
 
     # ----- Settings Page -----
     def create_settings_page(self):
