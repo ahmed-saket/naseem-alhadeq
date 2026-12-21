@@ -3,10 +3,6 @@
 import sys
 import os
 import sqlite3
-import hashlib
-import hmac
-import secrets
-import base64
 import math
 import json
 from pathlib import Path
@@ -24,6 +20,7 @@ from inventory import (
     get_inventory_total,
     get_returnable_weight,
 )
+from auth import hash_password, verify_password
 
 DB_FILENAME = "tissue_sales_redesigned.db"
 
@@ -55,35 +52,6 @@ def connect_db() -> sqlite3.Connection:
     return conn
 
 # ---------- Utility Functions ----------
-
-PASSWORD_HASH_SCHEME = "pbkdf2_sha256"
-PASSWORD_HASH_ITERATIONS = 310_000
-
-
-def hash_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_HASH_ITERATIONS)
-    salt_text = base64.urlsafe_b64encode(salt).decode("ascii")
-    digest_text = base64.urlsafe_b64encode(digest).decode("ascii")
-    return PASSWORD_HASH_SCHEME + "$" + str(PASSWORD_HASH_ITERATIONS) + "$" + salt_text + "$" + digest_text
-
-
-def verify_password(password: str, stored_hash: str) -> tuple[bool, bool]:
-    if stored_hash.startswith(PASSWORD_HASH_SCHEME + "$"):
-        try:
-            scheme, iterations_text, salt_text, digest_text = stored_hash.split("$", 3)
-            iterations = int(iterations_text)
-            if scheme != PASSWORD_HASH_SCHEME or not 100_000 <= iterations <= 2_000_000:
-                return False, False
-            salt = base64.urlsafe_b64decode(salt_text.encode("ascii"))
-            expected = base64.urlsafe_b64decode(digest_text.encode("ascii"))
-            actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
-            return hmac.compare_digest(actual, expected), False
-        except (ValueError, TypeError):
-            return False, False
-    legacy_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
-    return hmac.compare_digest(legacy_hash, stored_hash), True
-
 
 def get_setting(key: str, default=0.0) -> float:
     with connect_db() as conn:
