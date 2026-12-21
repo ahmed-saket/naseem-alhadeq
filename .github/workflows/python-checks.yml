@@ -16,7 +16,7 @@ jobs:
           python-version: "3.11"
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-      - name: Compile application and audit utility
-        run: python -m py_compile nasim_sales.py inventory.py scripts/audit_database.py
-      - name: Run business logic and audit tests
+      - name: Compile application and helper modules
+        run: python -m py_compile nasim_sales.py auth.py inventory.py scripts/audit_database.py
+      - name: Run all automated tests
         run: python -m unittest discover -s tests -v
