@@ -437,6 +437,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # الجدول يحتوي على الوزن، السعر لكل كجم، الإجمالي فقط
         self.sales_table = QtWidgets.QTableWidget(0,3)
         self.sales_table.setHorizontalHeaderLabels(['الوزن (كجم)','السعر لكل كجم (د.ل)','الإجمالي (د.ل)'])
+        self.sales_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.sales_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         layout.addWidget(self.sales_table)
 
@@ -569,6 +570,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # الجدول يحتوي على الوزن، السعر لكل كجم، الإجمالي فقط
         self.return_table = QtWidgets.QTableWidget(0,3)
         self.return_table.setHorizontalHeaderLabels(['الوزن (كجم)','السعر لكل كجم (د.ل)','الإجمالي (د.ل)'])
+        self.return_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.return_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         layout.addWidget(self.return_table)
 
